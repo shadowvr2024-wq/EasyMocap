@@ -38,3 +38,6 @@ To export the animation elsewhere later, select your models and use **Object →
 - Click **Make demo take** to test the Blender import without a headset.
 - Built with [three.js](https://threejs.org/).
 - This tool IS made with Claude.
+  
+UPDATES
+-12/18/2026 Mic support added, mp3 export
