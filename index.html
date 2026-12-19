@@ -49,13 +49,18 @@
     <button id="demoBtn">Make demo take</button>
     <button id="stopPlayBtn">Stop preview</button>
   </div>
+  <div class="row">
+    <label><input type="checkbox" id="mic"> Record mic</label>
+    <span id="micNote" class="sub" style="margin:0"></span>
+  </div>
   <div id="takes"></div>
   <div class="help">
     <b>In VR</b><br>
     Controllers: <b>A / X</b> = start/stop recording, <b>B / Y</b> = replay last take as a ghost.<br>
-    Hand tracking: <b>pinch with your left hand</b> = start/stop.<br><br>
+    Hand tracking: <b>pinch with your left hand</b> = start/stop.<br>
+    Tick <b>Record mic</b> before entering VR to record your voice with each take.<br><br>
     <b>Blender</b><br>
-    File → Import → glTF 2.0 → pick the .glb. You get animated empties (Head, Hand_L, Hand_R, finger joints). Set your scene FPS to match the export FPS.
+    File → Import → glTF 2.0 → pick the .glb. You get animated empties (Head, Hand_L, Hand_R, finger joints). Set your scene FPS to match the export FPS. For voice, add the .mp3 in the Video Sequencer (Add → Sound) at the animation's first frame.
   </div>
 </div>
 
@@ -193,7 +198,8 @@ function capture(frame) {
 // ---------- state ----------
 let state = 'idle';          // idle | countdown | rec | play
 let countdownEnd = 0, recStart = 0, recFrames = [];
-let playing = null;          // { take, start }
+let playing = null;          // { take, start, cycle }
+let playAudio = null;
 let takes = [];
 let takeCounter = 1;
 const prevButtons = new WeakMap();
@@ -202,6 +208,44 @@ function pulse(src, strength = 0.6, ms = 60) {
   try { src?.gamepad?.hapticActuators?.[0]?.pulse(strength, ms); } catch (e) {}
 }
 
+// ---------- mic ----------
+let micStream = null, mediaRec = null, micChunks = [];
+const micBox = document.getElementById('mic');
+const micNote = t => document.getElementById('micNote').textContent = t;
+micBox.onchange = async () => {
+  if (micBox.checked) {
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: true } });
+      micNote('mic ready');
+    } catch (e) { micBox.checked = false; micStream = null; micNote('mic blocked: ' + e.message); }
+  } else {
+    micStream?.getTracks().forEach(t => t.stop()); micStream = null; micNote('');
+  }
+};
+function startMic() {
+  if (!micStream) return;
+  micChunks = [];
+  try {
+    mediaRec = new MediaRecorder(micStream);
+    mediaRec.ondataavailable = e => { if (e.data.size) micChunks.push(e.data); };
+    mediaRec.start();
+  } catch (e) { mediaRec = null; console.warn('mic', e); }
+}
+function stopMic() {
+  return new Promise(res => {
+    if (!mediaRec || mediaRec.state === 'inactive') { mediaRec = null; return res(null); }
+    const mr = mediaRec; mediaRec = null;
+    mr.onstop = () => res(micChunks.length ? new Blob(micChunks, { type: mr.mimeType || 'audio/webm' }) : null);
+    mr.stop();
+  });
+}
+function beginRec(now) { state = 'rec'; recStart = now; recFrames = []; startMic(); }
+
+function stopAudio() {
+  if (playAudio) { playAudio.pause(); URL.revokeObjectURL(playAudio.src); playAudio = null; }
+}
+function stopPlay() { playing = null; stopAudio(); if (state === 'play') state = 'idle'; }
+
 function toggleRecord(src) {
   const now = performance.now();
   if (state === 'rec') {
@@ -209,18 +253,19 @@ function toggleRecord(src) {
   } else if (state === 'countdown') {
     state = 'idle';
   } else {
-    playing = null;
+    stopPlay();
     const cd = +document.getElementById('countdown').value;
     if (cd > 0) { state = 'countdown'; countdownEnd = now + cd * 1000; }
-    else { state = 'rec'; recStart = now; recFrames = []; }
+    else beginRec(now);
     pulse(src);
   }
 }
 
-function stopRecording() {
+async function stopRecording() {
   state = 'idle';
-  if (recFrames.length > 5) addTake(recFrames, null);
-  recFrames = [];
+  const frames = recFrames; recFrames = [];
+  const audio = await stopMic();
+  if (frames.length > 5) addTake(frames, null, audio);
 }
 
 function handleButtons(session) {
@@ -231,7 +276,7 @@ function handleButtons(session) {
     const edge = i => now[i] && !prev[i];
     if (edge(4)) toggleRecord(src);                           // A / X
     if (edge(5) && state !== 'rec' && state !== 'countdown') { // B / Y
-      if (state === 'play') { state = 'idle'; playing = null; }
+      if (state === 'play') stopPlay();
       else if (takes.length) { state = 'play'; startPlay(takes[takes.length - 1]); }
     }
     prevButtons.set(src, now);
@@ -241,19 +286,19 @@ function handleButtons(session) {
 renderer.xr.addEventListener('sessionstart', () => {
   const session = renderer.xr.getSession();
   hud.visible = true; lastHud = '';
-  playing = null; state = 'idle';
+  stopPlay(); state = 'idle';
   session.addEventListener('select', e => {
     if (e.inputSource.hand && e.inputSource.handedness === 'left') toggleRecord(null);
   });
 });
 renderer.xr.addEventListener('sessionend', () => {
   if (state === 'rec') stopRecording();
-  state = 'idle'; hud.visible = false; markerRoot.position.set(0, 0, 0); markerRoot.rotation.set(0, 0, 0);
+  stopPlay(); state = 'idle'; hud.visible = false; markerRoot.position.set(0, 0, 0); markerRoot.rotation.set(0, 0, 0);
   setMarkers(null);
 });
 
 // ---------- takes ----------
-function addTake(frames, label) {
+function addTake(frames, label, audio = null) {
   const names = new Set();
   for (const f of frames) for (const n in f.p) names.add(n);
   const take = {
@@ -263,6 +308,7 @@ function addTake(frames, label) {
     duration: frames[frames.length - 1].t,
     hasHands: [...names].some(n => n.includes('_wrist')),
     partNames: [...names],
+    audio,
     frames
   };
   takes.push(take);
@@ -272,7 +318,12 @@ function addTake(frames, label) {
 }
 
 function startPlay(take) {
-  playing = { take, start: performance.now() };
+  stopAudio();
+  playing = { take, start: performance.now(), cycle: 0 };
+  if (take.audio) {
+    playAudio = new Audio(URL.createObjectURL(take.audio));
+    playAudio.play().catch(() => {});
+  }
   if (renderer.xr.isPresenting) {           // ghost 1.5 m in front of you, facing you
     markerRoot.position.set(0, 0, -1.5); markerRoot.rotation.set(0, Math.PI, 0);
   } else {
@@ -350,6 +401,29 @@ function exportGLB(take) {
   );
 }
 
+async function exportMP3(take) {
+  try {
+    const { Mp3Encoder } = await import('https://cdn.jsdelivr.net/npm/@breezystack/lamejs@1.2.7/+esm');
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const ab = await ctx.decodeAudioData(await take.audio.arrayBuffer());
+    ctx.close();
+    // mix down to mono 16-bit
+    const n = ab.length, mono = new Int16Array(n), chs = ab.numberOfChannels;
+    const data = []; for (let c = 0; c < chs; c++) data.push(ab.getChannelData(c));
+    for (let i = 0; i < n; i++) {
+      let v = 0; for (let c = 0; c < chs; c++) v += data[c][i];
+      v = Math.max(-1, Math.min(1, v / chs)); mono[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+    }
+    const enc = new Mp3Encoder(1, ab.sampleRate, 128), parts = [];
+    for (let i = 0; i < n; i += 1152) { const b = enc.encodeBuffer(mono.subarray(i, i + 1152)); if (b.length) parts.push(b); }
+    parts.push(enc.flush());
+    download(new Blob(parts, { type: 'audio/mpeg' }), take.name + '.mp3');
+  } catch (e) {
+    console.warn('mp3 export failed, saving original audio', e);
+    download(take.audio, take.name + '.webm');
+  }
+}
+
 function exportJSON(take) {
   const data = { name: take.name, created: take.created, units: 'meters', upAxis: 'Y (WebXR, -Z forward)',
                  format: 'p[name] = [px,py,pz,qx,qy,qz,qw]', frames: take.frames };
@@ -380,23 +454,24 @@ function renderTakes() {
   for (const take of [...takes].reverse()) {
     const div = document.createElement('div'); div.className = 'take';
     div.innerHTML = `<div class="name">${take.name}</div>
-      <div class="meta">${take.duration.toFixed(1)} s · ${take.frames.length} frames · ${take.hasHands ? 'hand tracking' : 'controllers'} · ${take.partNames.length} tracks</div>
-      <div class="row"><button class="primary" data-a="glb">.glb</button><button data-a="json">.json</button>
+      <div class="meta">${take.duration.toFixed(1)} s · ${take.frames.length} frames · ${take.hasHands ? 'hand tracking' : 'controllers'} · ${take.partNames.length} tracks${take.audio ? ' · 🎤 voice' : ''}</div>
+      <div class="row"><button class="primary" data-a="glb">.glb</button><button data-a="json">.json</button>${take.audio ? '<button data-a="mp3">.mp3</button>' : ''}
       <button data-a="play">Preview</button><button data-a="del">Delete</button></div>`;
     div.querySelector('[data-a=glb]').onclick = () => exportGLB(take);
     div.querySelector('[data-a=json]').onclick = () => exportJSON(take);
+    if (take.audio) div.querySelector('[data-a=mp3]').onclick = () => exportMP3(take);
     div.querySelector('[data-a=play]').onclick = () => { state = 'play'; startPlay(take); };
     div.querySelector('[data-a=del]').onclick = () => {
       if (!confirm('Delete ' + take.name + '?')) return;
       takes = takes.filter(t => t !== take); DB.del(take.id);
-      if (playing?.take === take) { playing = null; state = 'idle'; setMarkers(null); }
+      if (playing?.take === take) { stopPlay(); setMarkers(null); }
       renderTakes();
     };
     el.appendChild(div);
   }
 }
 document.getElementById('demoBtn').onclick = () => { const t = demoTake(); state = 'play'; startPlay(t); };
-document.getElementById('stopPlayBtn').onclick = () => { playing = null; state = 'idle'; setMarkers(null); };
+document.getElementById('stopPlayBtn').onclick = () => { stopPlay(); setMarkers(null); };
 
 // ---------- storage (takes survive a refresh / browser crash) ----------
 const DB = {
@@ -436,13 +511,18 @@ renderer.setAnimationLoop((time, frame) => {
   if (frame) {
     live = capture(frame);
     handleButtons(frame.session);
-    if (state === 'countdown' && now >= countdownEnd) { state = 'rec'; recStart = now; recFrames = []; }
+    if (state === 'countdown' && now >= countdownEnd) beginRec(now);
     if (state === 'rec') recFrames.push({ t: (now - recStart) / 1000, p: live });
   }
 
   if (state === 'play' && playing) {
     const tk = playing.take;
-    const t = ((now - playing.start) / 1000) % Math.max(tk.duration, 0.001);
+    const el = (now - playing.start) / 1000, dur = Math.max(tk.duration, 0.001);
+    const cycle = Math.floor(el / dur), t = el % dur;
+    if (cycle !== playing.cycle) {          // looped: restart voice so it stays in sync
+      playing.cycle = cycle;
+      if (playAudio) { playAudio.currentTime = 0; playAudio.play().catch(() => {}); }
+    }
     setMarkers(frameAt(tk, t).p, true);
   } else if (live) {
     markerRoot.position.set(0, 0, 0); markerRoot.rotation.set(0, 0, 0);
@@ -451,7 +531,7 @@ renderer.setAnimationLoop((time, frame) => {
 
   if (renderer.xr.isPresenting) {
     const hint = `Takes: ${takes.length}   ·   A/X or left pinch: record   ·   B/Y: replay`;
-    if (state === 'rec') drawHud('● REC ' + fmt((now - recStart) / 1000), 'press A/X or pinch left to stop', '#ff4d5e');
+    if (state === 'rec') drawHud('● REC ' + fmt((now - recStart) / 1000) + (mediaRec ? '  🎤' : ''), 'press A/X or pinch left to stop', '#ff4d5e');
     else if (state === 'countdown') drawHud(String(Math.ceil((countdownEnd - now) / 1000)), 'get into position…', '#ffcf6e');
     else if (state === 'play') drawHud('▶ ' + playing.take.name, 'B/Y to stop', '#6ea8ff');
     else drawHud('READY', hint, '#e8eaf0');
