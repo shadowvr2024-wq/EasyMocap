@@ -1,0 +1,466 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VR MoCap</title>
+<style>
+  :root { --bg:#0f1115; --panel:#181b22; --line:#2a2f3a; --text:#e8eaf0; --dim:#9098a8; --accent:#6ea8ff; --rec:#ff4d5e; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--text); font:14px/1.4 system-ui,Segoe UI,Roboto,sans-serif; overflow:hidden; }
+  canvas { display:block; }
+  #panel { position:absolute; top:12px; left:12px; width:340px; max-height:calc(100% - 90px); overflow:auto;
+           background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px; }
+  h1 { font-size:18px; margin:0 0 4px; }
+  .sub { color:var(--dim); font-size:12px; margin-bottom:12px; }
+  .row { display:flex; gap:8px; align-items:center; margin:8px 0; flex-wrap:wrap; }
+  label { color:var(--dim); font-size:12px; }
+  select, button { background:#222733; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:6px 10px; font:inherit; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:var(--accent); color:#0b1020; border-color:var(--accent); font-weight:600; }
+  .take { border:1px solid var(--line); border-radius:10px; padding:8px 10px; margin:8px 0; }
+  .take .name { font-weight:600; }
+  .take .meta { color:var(--dim); font-size:12px; }
+  .take .row { margin:6px 0 0; }
+  .take button { padding:4px 8px; font-size:12px; }
+  .help { color:var(--dim); font-size:12px; border-top:1px solid var(--line); margin-top:12px; padding-top:10px; }
+  .help b { color:var(--text); }
+  #warn { color:#ffcf6e; font-size:12px; display:none; margin:6px 0; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="panel">
+  <h1>VR MoCap</h1>
+  <div class="sub">Records head, controllers & finger joints → .glb for Blender</div>
+  <div id="warn"></div>
+  <div class="row">
+    <label>Export FPS</label>
+    <select id="fps"><option>24</option><option selected>30</option><option>60</option></select>
+    <label>Countdown</label>
+    <select id="countdown"><option value="0">off</option><option value="3" selected>3 s</option><option value="5">5 s</option></select>
+  </div>
+  <div class="row">
+    <button id="demoBtn">Make demo take</button>
+    <button id="stopPlayBtn">Stop preview</button>
+  </div>
+  <div id="takes"></div>
+  <div class="help">
+    <b>In VR</b><br>
+    Controllers: <b>A / X</b> = start/stop recording, <b>B / Y</b> = replay last take as a ghost.<br>
+    Hand tracking: <b>pinch with your left hand</b> = start/stop.<br><br>
+    <b>Blender</b><br>
+    File → Import → glTF 2.0 → pick the .glb. You get animated empties (Head, Hand_L, Hand_R, finger joints). Set your scene FPS to match the export FPS.
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+// ---------- scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x14171d);
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.01, 100);
+camera.position.set(1.8, 1.7, 2.4);
+scene.add(camera);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 1.2, 0);
+controls.update();
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x334455, 2.2));
+const dir = new THREE.DirectionalLight(0xffffff, 1.5); dir.position.set(2, 4, 3); scene.add(dir);
+const grid = new THREE.GridHelper(6, 12, 0x3a4252, 0x262b36); scene.add(grid);
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+const sessionInit = { optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking'] };
+document.body.appendChild(VRButton.createButton(renderer, sessionInit));
+
+const warn = document.getElementById('warn');
+if (!navigator.xr) {
+  warn.style.display = 'block';
+  warn.textContent = 'No WebXR in this browser. Open this on your Quest browser, or PC Chrome/Edge with Quest Link. You can still preview and export demo takes here.';
+}
+
+// ---------- markers (live view + playback ghost) ----------
+const markerRoot = new THREE.Group(); scene.add(markerRoot);
+const markers = new Map();
+const matHead = new THREE.MeshStandardMaterial({ color: 0x6ea8ff });
+const matL = new THREE.MeshStandardMaterial({ color: 0x5fe0a0 });
+const matR = new THREE.MeshStandardMaterial({ color: 0xffa95f });
+const jointGeo = new THREE.SphereGeometry(0.009, 10, 8);
+
+function makeMarker(name) {
+  let obj;
+  if (name === 'Head') {
+    obj = new THREE.Group();
+    obj.add(new THREE.Mesh(new THREE.BoxGeometry(0.17, 0.21, 0.2), matHead));
+    const nose = new THREE.Mesh(new THREE.ConeGeometry(0.03, 0.08, 12), matHead);
+    nose.rotation.x = -Math.PI / 2; nose.position.z = -0.13; obj.add(nose);
+  } else if (name === 'Hand_L' || name === 'Hand_R') {
+    obj = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.03, 0.12), name === 'Hand_L' ? matL : matR);
+  } else {
+    obj = new THREE.Mesh(jointGeo, name.startsWith('L_') ? matL : matR);
+  }
+  markerRoot.add(obj); markers.set(name, obj);
+  return obj;
+}
+
+function setMarkers(parts, showHead = true) {
+  for (const m of markers.values()) m.visible = false;
+  if (!parts) return;
+  for (const name in parts) {
+    if (name === 'Head' && !showHead) continue;
+    const a = parts[name];
+    const m = markers.get(name) || makeMarker(name);
+    m.position.set(a[0], a[1], a[2]);
+    m.quaternion.set(a[3], a[4], a[5], a[6]);
+    m.visible = true;
+  }
+}
+
+// ---------- in-VR HUD (head-locked) ----------
+const hudCanvas = document.createElement('canvas'); hudCanvas.width = 1024; hudCanvas.height = 256;
+const hudCtx = hudCanvas.getContext('2d');
+const hudTex = new THREE.CanvasTexture(hudCanvas);
+const hud = new THREE.Mesh(
+  new THREE.PlaneGeometry(0.5, 0.125),
+  new THREE.MeshBasicMaterial({ map: hudTex, transparent: true, depthTest: false })
+);
+hud.position.set(0, 0.17, -0.9); hud.renderOrder = 999; hud.visible = false;
+camera.add(hud);
+let lastHud = '';
+function drawHud(big, small, color) {
+  const key = big + '|' + small + '|' + color;
+  if (key === lastHud) return; lastHud = key;
+  hudCtx.clearRect(0, 0, 1024, 256);
+  hudCtx.fillStyle = 'rgba(15,17,21,0.75)';
+  hudCtx.beginPath(); hudCtx.roundRect(8, 8, 1008, 240, 40); hudCtx.fill();
+  hudCtx.fillStyle = color; hudCtx.font = 'bold 84px system-ui, sans-serif'; hudCtx.textAlign = 'center';
+  hudCtx.fillText(big, 512, 120);
+  hudCtx.fillStyle = '#c8cfdc'; hudCtx.font = '40px system-ui, sans-serif';
+  hudCtx.fillText(small, 512, 200);
+  hudTex.needsUpdate = true;
+}
+
+// ---------- capture ----------
+function poseArr(t) {
+  const p = t.position, o = t.orientation;
+  return [p.x, p.y, p.z, o.x, o.y, o.z, o.w];
+}
+
+function capture(frame) {
+  const ref = renderer.xr.getReferenceSpace();
+  const out = {};
+  const vp = frame.getViewerPose(ref);
+  if (vp) out.Head = poseArr(vp.transform);
+  for (const src of frame.session.inputSources) {
+    const side = src.handedness === 'left' ? 'L' : src.handedness === 'right' ? 'R' : null;
+    if (!side) continue;
+    if (src.hand && frame.getJointPose) {
+      for (const [jointName, space] of src.hand.entries()) {
+        const p = frame.getJointPose(space, ref);
+        if (p) out[side + '_' + jointName.replace(/-/g, '_')] = poseArr(p.transform);
+      }
+      if (out[side + '_wrist']) out['Hand_' + side] = out[side + '_wrist'];
+    } else if (src.gripSpace) {
+      const p = frame.getPose(src.gripSpace, ref);
+      if (p) out['Hand_' + side] = poseArr(p.transform);
+    }
+  }
+  return out;
+}
+
+// ---------- state ----------
+let state = 'idle';          // idle | countdown | rec | play
+let countdownEnd = 0, recStart = 0, recFrames = [];
+let playing = null;          // { take, start }
+let takes = [];
+let takeCounter = 1;
+const prevButtons = new WeakMap();
+
+function pulse(src, strength = 0.6, ms = 60) {
+  try { src?.gamepad?.hapticActuators?.[0]?.pulse(strength, ms); } catch (e) {}
+}
+
+function toggleRecord(src) {
+  const now = performance.now();
+  if (state === 'rec') {
+    stopRecording(); pulse(src, 0.8, 120);
+  } else if (state === 'countdown') {
+    state = 'idle';
+  } else {
+    playing = null;
+    const cd = +document.getElementById('countdown').value;
+    if (cd > 0) { state = 'countdown'; countdownEnd = now + cd * 1000; }
+    else { state = 'rec'; recStart = now; recFrames = []; }
+    pulse(src);
+  }
+}
+
+function stopRecording() {
+  state = 'idle';
+  if (recFrames.length > 5) addTake(recFrames, null);
+  recFrames = [];
+}
+
+function handleButtons(session) {
+  for (const src of session.inputSources) {
+    const gp = src.gamepad; if (!gp || src.hand) continue;
+    const prev = prevButtons.get(src) || [];
+    const now = gp.buttons.map(b => b.pressed);
+    const edge = i => now[i] && !prev[i];
+    if (edge(4)) toggleRecord(src);                           // A / X
+    if (edge(5) && state !== 'rec' && state !== 'countdown') { // B / Y
+      if (state === 'play') { state = 'idle'; playing = null; }
+      else if (takes.length) { state = 'play'; startPlay(takes[takes.length - 1]); }
+    }
+    prevButtons.set(src, now);
+  }
+}
+
+renderer.xr.addEventListener('sessionstart', () => {
+  const session = renderer.xr.getSession();
+  hud.visible = true; lastHud = '';
+  playing = null; state = 'idle';
+  session.addEventListener('select', e => {
+    if (e.inputSource.hand && e.inputSource.handedness === 'left') toggleRecord(null);
+  });
+});
+renderer.xr.addEventListener('sessionend', () => {
+  if (state === 'rec') stopRecording();
+  state = 'idle'; hud.visible = false; markerRoot.position.set(0, 0, 0); markerRoot.rotation.set(0, 0, 0);
+  setMarkers(null);
+});
+
+// ---------- takes ----------
+function addTake(frames, label) {
+  const names = new Set();
+  for (const f of frames) for (const n in f.p) names.add(n);
+  const take = {
+    id: Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+    name: label || 'Take_' + String(takeCounter++).padStart(2, '0'),
+    created: new Date().toISOString(),
+    duration: frames[frames.length - 1].t,
+    hasHands: [...names].some(n => n.includes('_wrist')),
+    partNames: [...names],
+    frames
+  };
+  takes.push(take);
+  DB.put(take);
+  renderTakes();
+  return take;
+}
+
+function startPlay(take) {
+  playing = { take, start: performance.now() };
+  if (renderer.xr.isPresenting) {           // ghost 1.5 m in front of you, facing you
+    markerRoot.position.set(0, 0, -1.5); markerRoot.rotation.set(0, Math.PI, 0);
+  } else {
+    markerRoot.position.set(0, 0, 0); markerRoot.rotation.set(0, 0, 0);
+  }
+}
+
+function frameAt(take, t) {
+  const f = take.frames; let lo = 0, hi = f.length - 1;
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (f[mid].t <= t) lo = mid; else hi = mid - 1; }
+  return f[lo];
+}
+
+// ---------- resample + export ----------
+function resample(take, fps) {
+  const lists = {};
+  for (const f of take.frames) for (const n in f.p) (lists[n] ||= []).push({ t: f.t, a: f.p[n] });
+  const dur = take.duration;
+  const count = Math.max(2, Math.floor(dur * fps) + 1);
+  const times = new Float32Array(count);
+  for (let i = 0; i < count; i++) times[i] = i / fps;
+  const qa = new THREE.Quaternion(), qb = new THREE.Quaternion(), q = new THREE.Quaternion();
+  const out = {};
+  for (const name in lists) {
+    const L = lists[name];
+    const pos = new Float32Array(count * 3), rot = new Float32Array(count * 4);
+    let idx = 0, px = 0, py = 0, pz = 0, pw = 1, first = true;
+    for (let i = 0; i < count; i++) {
+      const t = times[i];
+      while (idx < L.length - 1 && L[idx + 1].t <= t) idx++;
+      let a = L[idx].a, b = a, k = 0;
+      if (t > L[idx].t && idx < L.length - 1) { b = L[idx + 1].a; k = (t - L[idx].t) / (L[idx + 1].t - L[idx].t); }
+      if (t < L[0].t) { a = b = L[0].a; k = 0; }
+      pos[i * 3] = a[0] + (b[0] - a[0]) * k;
+      pos[i * 3 + 1] = a[1] + (b[1] - a[1]) * k;
+      pos[i * 3 + 2] = a[2] + (b[2] - a[2]) * k;
+      qa.set(a[3], a[4], a[5], a[6]); qb.set(b[3], b[4], b[5], b[6]);
+      q.slerpQuaternions(qa, qb, k).normalize();
+      if (!first && (q.x * px + q.y * py + q.z * pz + q.w * pw) < 0) q.set(-q.x, -q.y, -q.z, -q.w); // keep rotations continuous
+      first = false; px = q.x; py = q.y; pz = q.z; pw = q.w;
+      rot.set([q.x, q.y, q.z, q.w], i * 4);
+    }
+    out[name] = { pos, rot };
+  }
+  return { times, parts: out };
+}
+
+function download(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+function exportGLB(take) {
+  const fps = +document.getElementById('fps').value;
+  const { times, parts } = resample(take, fps);
+  const exportScene = new THREE.Scene();
+  const root = new THREE.Object3D(); root.name = 'MoCap_' + take.name; exportScene.add(root);
+  const tracks = [];
+  for (const name in parts) {
+    const o = new THREE.Object3D(); o.name = name;
+    const { pos, rot } = parts[name];
+    o.position.fromArray(pos, 0); o.quaternion.fromArray(rot, 0);
+    root.add(o);
+    tracks.push(new THREE.VectorKeyframeTrack(name + '.position', times, pos));
+    tracks.push(new THREE.QuaternionKeyframeTrack(name + '.quaternion', times, rot));
+  }
+  const clip = new THREE.AnimationClip(take.name, -1, tracks);
+  new GLTFExporter().parse(
+    exportScene,
+    result => download(new Blob([result], { type: 'model/gltf-binary' }), take.name + '_' + fps + 'fps.glb'),
+    err => alert('Export failed: ' + err),
+    { binary: true, animations: [clip] }
+  );
+}
+
+function exportJSON(take) {
+  const data = { name: take.name, created: take.created, units: 'meters', upAxis: 'Y (WebXR, -Z forward)',
+                 format: 'p[name] = [px,py,pz,qx,qy,qz,qw]', frames: take.frames };
+  download(new Blob([JSON.stringify(data)], { type: 'application/json' }), take.name + '.json');
+}
+
+// ---------- demo take (to test the Blender pipeline without a headset) ----------
+function demoTake() {
+  const frames = [];
+  const e = new THREE.Euler(), q = new THREE.Quaternion();
+  for (let i = 0; i <= 240; i++) {
+    const t = i / 60, p = {};
+    q.setFromEuler(e.set(Math.sin(t * 2) * 0.15, Math.sin(t) * 0.5, 0));
+    p.Head = [Math.sin(t) * 0.1, 1.65 + Math.sin(t * 4) * 0.02, 0, ...q.toArray()];
+    q.setFromEuler(e.set(0, 0, Math.sin(t * 6) * 0.6));
+    p.Hand_L = [-0.3, 1.35 + Math.sin(t * 6) * 0.15, -0.25, ...q.toArray()];
+    q.setFromEuler(e.set(Math.sin(t * 3) * 0.4, 0, 0));
+    p.Hand_R = [0.3, 1.0, -0.2 + Math.sin(t * 3) * 0.12, ...q.toArray()];
+    frames.push({ t, p });
+  }
+  return addTake(frames, 'Demo_' + String(takeCounter++).padStart(2, '0'));
+}
+
+// ---------- UI ----------
+function renderTakes() {
+  const el = document.getElementById('takes');
+  el.innerHTML = takes.length ? '' : '<div class="sub">No takes yet. Enter VR and press A/X to record.</div>';
+  for (const take of [...takes].reverse()) {
+    const div = document.createElement('div'); div.className = 'take';
+    div.innerHTML = `<div class="name">${take.name}</div>
+      <div class="meta">${take.duration.toFixed(1)} s · ${take.frames.length} frames · ${take.hasHands ? 'hand tracking' : 'controllers'} · ${take.partNames.length} tracks</div>
+      <div class="row"><button class="primary" data-a="glb">.glb</button><button data-a="json">.json</button>
+      <button data-a="play">Preview</button><button data-a="del">Delete</button></div>`;
+    div.querySelector('[data-a=glb]').onclick = () => exportGLB(take);
+    div.querySelector('[data-a=json]').onclick = () => exportJSON(take);
+    div.querySelector('[data-a=play]').onclick = () => { state = 'play'; startPlay(take); };
+    div.querySelector('[data-a=del]').onclick = () => {
+      if (!confirm('Delete ' + take.name + '?')) return;
+      takes = takes.filter(t => t !== take); DB.del(take.id);
+      if (playing?.take === take) { playing = null; state = 'idle'; setMarkers(null); }
+      renderTakes();
+    };
+    el.appendChild(div);
+  }
+}
+document.getElementById('demoBtn').onclick = () => { const t = demoTake(); state = 'play'; startPlay(t); };
+document.getElementById('stopPlayBtn').onclick = () => { playing = null; state = 'idle'; setMarkers(null); };
+
+// ---------- storage (takes survive a refresh / browser crash) ----------
+const DB = {
+  db: null,
+  async open() {
+    this.db = await new Promise((res, rej) => {
+      const r = indexedDB.open('vr-mocap', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('takes', { keyPath: 'id' });
+      r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+    });
+  },
+  req(mode, fn) {
+    if (!this.db) return Promise.resolve(null);
+    return new Promise((res, rej) => {
+      const r = fn(this.db.transaction('takes', mode).objectStore('takes'));
+      r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+    }).catch(e => console.warn('storage', e));
+  },
+  all() { return this.req('readonly', s => s.getAll()); },
+  put(t) { return this.req('readwrite', s => s.put(t)); },
+  del(id) { return this.req('readwrite', s => s.delete(id)); }
+};
+try {
+  await DB.open();
+  takes = ((await DB.all()) || []).sort((a, b) => a.created.localeCompare(b.created));
+  takeCounter = takes.length + 1;
+} catch (e) { console.warn('IndexedDB unavailable', e); }
+renderTakes();
+
+// ---------- loop ----------
+const fmt = s => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+
+renderer.setAnimationLoop((time, frame) => {
+  const now = performance.now();
+  let live = null;
+
+  if (frame) {
+    live = capture(frame);
+    handleButtons(frame.session);
+    if (state === 'countdown' && now >= countdownEnd) { state = 'rec'; recStart = now; recFrames = []; }
+    if (state === 'rec') recFrames.push({ t: (now - recStart) / 1000, p: live });
+  }
+
+  if (state === 'play' && playing) {
+    const tk = playing.take;
+    const t = ((now - playing.start) / 1000) % Math.max(tk.duration, 0.001);
+    setMarkers(frameAt(tk, t).p, true);
+  } else if (live) {
+    markerRoot.position.set(0, 0, 0); markerRoot.rotation.set(0, 0, 0);
+    setMarkers(live, false);
+  }
+
+  if (renderer.xr.isPresenting) {
+    const hint = `Takes: ${takes.length}   ·   A/X or left pinch: record   ·   B/Y: replay`;
+    if (state === 'rec') drawHud('● REC ' + fmt((now - recStart) / 1000), 'press A/X or pinch left to stop', '#ff4d5e');
+    else if (state === 'countdown') drawHud(String(Math.ceil((countdownEnd - now) / 1000)), 'get into position…', '#ffcf6e');
+    else if (state === 'play') drawHud('▶ ' + playing.take.name, 'B/Y to stop', '#6ea8ff');
+    else drawHud('READY', hint, '#e8eaf0');
+  } else {
+    controls.update();
+  }
+
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
