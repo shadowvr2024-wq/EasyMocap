@@ -63,7 +63,7 @@
   </div>
   <div class="row">
     <label>Video:</label>
-    <label><input type="checkbox" id="vidStars" checked> stars</label>
+    <select id="vidBg"><option value="green" selected>green screen</option><option value="stars">stars</option><option value="dark">dark</option></select>
     <label><input type="checkbox" id="vidGrid"> floor grid</label>
     <label>distance</label><input type="number" id="vidDist" value="1.3" step="0.1" min="0.5">
   </div>
@@ -92,7 +92,7 @@
     Controllers: <b>A / X</b> = start/stop recording, <b>B / Y</b> = replay last take as a ghost.<br>
     Hand tracking: <b>pinch with your left hand</b> = start/stop.<br>
     Tick <b>Record mic</b> before entering VR to record your voice with each take.<br>
-    <b>Video:</b> each take's <b>Video</b> button films it from the front (with your voice) as MP4/WebM. Use it on your PC; it plays in real time.<br>
+    <b>Video:</b> each take's <b>Video</b> button films it from the front (with your voice) as MP4/WebM, on a green screen by default. Use it on your PC; it plays in real time.<br>
     <b>Custom model:</b> load a .glb and set each object to Head / Left hand / Right hand / Body. It copies you in VR, and <b>Model .glb</b> exports it already animated.<br><br>
     <b>Blender</b><br>
     File → Import → glTF 2.0 → pick the .glb. You get animated empties (Head, Hand_L, Hand_R, finger joints). Set your scene FPS to match the export FPS. For voice, add the .mp3 in the Video Sequencer (Add → Sound) at the animation's first frame.
@@ -523,8 +523,10 @@ function handleButtons(session) {
   }
 }
 
+let desktopBg = null;
 renderer.xr.addEventListener('sessionstart', () => {
   const session = renderer.xr.getSession();
+  desktopBg = scene.background; scene.background = new THREE.Color(0x000000);   // pure black in the headset: easy on the eyes
   hud.visible = true; lastHud = '';
   stopPlay(); state = 'idle';
   session.addEventListener('select', e => {
@@ -533,6 +535,7 @@ renderer.xr.addEventListener('sessionstart', () => {
 });
 renderer.xr.addEventListener('sessionend', () => {
   if (state === 'rec') stopRecording();
+  if (desktopBg) scene.background = desktopBg;
   stopPlay(); state = 'idle'; hud.visible = false; markerRoot.position.set(0, 0, 0); markerRoot.rotation.set(0, 0, 0);
   setMarkers(null);
 });
@@ -734,7 +737,9 @@ async function exportVideo(take, btn) {
   controls.target.set(hx, hy - 0.3, hz);
   camera.position.set(hx + fx * dist, hy - 0.15, hz + fz * dist); controls.update();
   grid.visible = document.getElementById('vidGrid').checked;
-  if (document.getElementById('vidStars').checked) scene.background = starBackground();
+  const bgMode = document.getElementById('vidBg').value;
+  scene.background = bgMode === 'green' ? new THREE.Color(0x00b140)      // standard chroma-key green
+                   : bgMode === 'stars' ? starBackground() : new THREE.Color(0x000000);
 
   const stream = renderer.domElement.captureStream(30);
   let actx = null, src = null;
