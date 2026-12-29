@@ -25,6 +25,14 @@
   .take button { padding:4px 8px; font-size:12px; }
   .help { color:var(--dim); font-size:12px; border-top:1px solid var(--line); margin-top:12px; padding-top:10px; }
   .help b { color:var(--text); }
+  input[type=number] { background:#222733; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:3px 4px; font:inherit; font-size:12px; width:52px; }
+  .section { border-top:1px solid var(--line); margin-top:10px; padding-top:8px; }
+  .part { display:flex; align-items:center; gap:6px; margin:4px 0; }
+  .part .pn { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; }
+  .part select { padding:3px 6px; font-size:12px; }
+  .off { margin:6px 0; font-size:12px; }
+  .off .grid { display:grid; grid-template-columns: 22px repeat(3, 1fr); gap:3px; align-items:center; margin-top:3px; }
+  .off .grid span { color:var(--dim); font-size:11px; }
   #warn { color:#ffcf6e; font-size:12px; display:none; margin:6px 0; }
 </style>
 <script type="importmap">
@@ -53,12 +61,39 @@
     <label><input type="checkbox" id="mic"> Record mic</label>
     <span id="micNote" class="sub" style="margin:0"></span>
   </div>
+  <div class="row">
+    <label>Video:</label>
+    <label><input type="checkbox" id="vidStars" checked> stars</label>
+    <label><input type="checkbox" id="vidGrid"> floor grid</label>
+    <label>distance</label><input type="number" id="vidDist" value="1.3" step="0.1" min="0.5">
+  </div>
+  <div class="section">
+    <div class="row" style="margin-top:0"><b style="font-size:13px">Custom model</b></div>
+    <div class="row">
+      <button id="loadModelBtn">Load model (.glb)</button>
+      <input type="file" id="modelFile" accept=".glb,.gltf" style="display:none">
+      <button id="removeModelBtn" style="display:none">Remove</button>
+    </div>
+    <div id="modelInfo" class="sub" style="margin:0"></div>
+    <div id="modelControls" style="display:none">
+      <div class="row">
+        <label>Scale</label><input type="number" id="modelScale" value="1" step="0.05" min="0.01">
+        <label><input type="checkbox" id="showMarkers"> Show markers</label>
+      </div>
+      <div class="sub" style="margin:4px 0">Pick which body part each object follows:</div>
+      <div id="partList"></div>
+      <div id="offsetList"></div>
+    </div>
+  </div>
+  <div class="section"></div>
   <div id="takes"></div>
   <div class="help">
     <b>In VR</b><br>
     Controllers: <b>A / X</b> = start/stop recording, <b>B / Y</b> = replay last take as a ghost.<br>
     Hand tracking: <b>pinch with your left hand</b> = start/stop.<br>
-    Tick <b>Record mic</b> before entering VR to record your voice with each take.<br><br>
+    Tick <b>Record mic</b> before entering VR to record your voice with each take.<br>
+    <b>Video:</b> each take's <b>Video</b> button films it from the front (with your voice) as MP4/WebM. Use it on your PC; it plays in real time.<br>
+    <b>Custom model:</b> load a .glb and set each object to Head / Left hand / Right hand / Body. It copies you in VR, and <b>Model .glb</b> exports it already animated.<br><br>
     <b>Blender</b><br>
     File → Import → glTF 2.0 → pick the .glb. You get animated empties (Head, Hand_L, Hand_R, finger joints). Set your scene FPS to match the export FPS. For voice, add the .mp3 in the Video Sequencer (Add → Sound) at the animation's first frame.
   </div>
@@ -69,6 +104,8 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 import { VRButton } from 'three/addons/webxr/VRButton.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
 // ---------- scene ----------
 const renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -81,15 +118,19 @@ document.body.appendChild(renderer.domElement);
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x14171d);
 const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.01, 100);
-camera.position.set(1.8, 1.7, 2.4);
+camera.position.set(1.3, 1.65, -2.3);   // in front of you (you face -Z)
 scene.add(camera);
 
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.target.set(0, 1.2, 0);
 controls.update();
 
-scene.add(new THREE.HemisphereLight(0xffffff, 0x334455, 2.2));
-const dir = new THREE.DirectionalLight(0xffffff, 1.5); dir.position.set(2, 4, 3); scene.add(dir);
+// lighting that makes real materials look right: soft studio reflections + a key light
+renderer.toneMapping = THREE.NeutralToneMapping;
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environmentIntensity = 0.9;
+scene.add(new THREE.HemisphereLight(0xffffff, 0x334455, 0.7));
+const dir = new THREE.DirectionalLight(0xffffff, 1.6); dir.position.set(2, 4, -3); scene.add(dir);
 const grid = new THREE.GridHelper(6, 12, 0x3a4252, 0x262b36); scene.add(grid);
 
 addEventListener('resize', () => {
@@ -133,6 +174,7 @@ function makeMarker(name) {
 function setMarkers(parts, showHead = true) {
   for (const m of markers.values()) m.visible = false;
   if (!parts) return;
+  if (model && !document.getElementById('showMarkers').checked) return;
   for (const name in parts) {
     if (name === 'Head' && !showHead) continue;
     const a = parts[name];
@@ -142,6 +184,203 @@ function setMarkers(parts, showHead = true) {
     m.visible = true;
   }
 }
+
+// ---------- custom model ----------
+const gltfLoader = new GLTFLoader();
+const PART_OPTS = [['', '—'], ['Head', 'Head'], ['Hand_L', 'Left hand'], ['Hand_R', 'Right hand'], ['Body', 'Body']];
+const PART_LABEL = Object.fromEntries(PART_OPTS);
+const DEFAULT_OFF = { Head: [0, 0, 0], Hand_L: [0, 0, 0], Hand_R: [0, 0, 0], Body: [0, -30, 6] }; // cm, in each tracker's own frame
+const REST_PARTS = {
+  Head: [0, 1.6, 0, 0, 0, 0, 1],
+  Hand_L: [-0.24, 1.1, -0.18, 0, 0, 0, 1],
+  Hand_R: [0.24, 1.1, -0.18, 0, 0, 0, 1]
+};
+const rigRoot = new THREE.Group(); markerRoot.add(rigRoot);
+let model = null;   // { name, buffer, root, objects: Map, assign: {obj: part}, offsets: {part: {p, r}}, scale }
+let bodyYaw = null;
+const D2R = Math.PI / 180;
+const _M = new THREE.Matrix4(), _O = new THREE.Matrix4(), _S = new THREE.Matrix4();
+const _p = new THREE.Vector3(), _q = new THREE.Quaternion(), _e = new THREE.Euler(), _one = new THREE.Vector3(1, 1, 1);
+
+function guessPart(name) {
+  const n = name.toLowerCase();
+  if (/head|helmet|face|skull/.test(n)) return 'Head';
+  if (/hand|glove|palm|fist|mitt/.test(n)) {
+    if (/left|(^|[^a-z])l([^a-z]|$)/.test(n)) return 'Hand_L';
+    if (/right|(^|[^a-z])r([^a-z]|$)/.test(n)) return 'Hand_R';
+  }
+  if (/body|torso|chest|spine|shirt/.test(n)) return 'Body';
+  return '';
+}
+
+function yawOnly(q) {
+  const f = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
+  return Math.atan2(-f.x, -f.z);
+}
+function lerpAngle(a, b, k) {
+  let d = b - a; while (d > Math.PI) d -= 2 * Math.PI; while (d < -Math.PI) d += 2 * Math.PI;
+  return a + d * k;
+}
+// body follows the head's position, but only turns (yaw), and lags a little behind like a real torso
+function bodyArr(head, yaw) {
+  _q.setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
+  return [head[0], head[1], head[2], _q.x, _q.y, _q.z, _q.w];
+}
+
+function partMatrix(arr, part, obj, out) {
+  const off = model.offsets[part] || { p: [0, 0, 0], r: [0, 0, 0] };
+  _M.compose(_p.set(arr[0], arr[1], arr[2]), _q.set(arr[3], arr[4], arr[5], arr[6]), _one);
+  _O.compose(_p.set(off.p[0] / 100, off.p[1] / 100, off.p[2] / 100),
+             _q.setFromEuler(_e.set(off.r[0] * D2R, off.r[1] * D2R, off.r[2] * D2R)), _one);
+  const s = obj.userData.baseScale;
+  _S.makeScale(s.x * model.scale, s.y * model.scale, s.z * model.scale);
+  return out.multiplyMatrices(_M, _O).multiply(_S);
+}
+
+function updateModel(parts, showHead, live) {
+  if (!model || !parts) return;
+  let body = null;
+  if (parts.Head) {
+    _q.set(parts.Head[3], parts.Head[4], parts.Head[5], parts.Head[6]);
+    const target = yawOnly(_q);
+    bodyYaw = (bodyYaw === null || !live) ? target : lerpAngle(bodyYaw, target, 0.06);
+    body = bodyArr(parts.Head, bodyYaw);
+  }
+  const m = new THREE.Matrix4();
+  for (const [name, part] of Object.entries(model.assign)) {
+    if (!part) continue;
+    const obj = model.objects.get(name); if (!obj) continue;
+    const arr = part === 'Body' ? body : parts[part];
+    if (!arr) { obj.visible = false; continue; }
+    obj.visible = !(part === 'Head' && !showHead);
+    partMatrix(arr, part, obj, m).decompose(obj.position, obj.quaternion, obj.scale);
+  }
+}
+
+function applyAssignments() {
+  for (const [name, obj] of model.objects) {
+    const part = model.assign[name];
+    if (part) {
+      if (obj.parent !== rigRoot) rigRoot.add(obj);
+      if (!model.offsets[part]) model.offsets[part] = { p: [...DEFAULT_OFF[part]], r: [0, 0, 0] };
+    } else if (obj.parent !== obj.userData.homeParent) {
+      obj.userData.homeParent.add(obj);
+      const h = obj.userData.home;
+      obj.position.copy(h.p); obj.quaternion.copy(h.q); obj.scale.copy(h.s); obj.visible = true;
+    }
+  }
+}
+
+async function loadModel(buffer, name, saved) {
+  removeModel(false);
+  let gltf;
+  try { gltf = await gltfLoader.parseAsync(buffer.slice(0), ''); }
+  catch (e) { alert('Could not load that model: ' + e.message); return; }
+  const root = gltf.scene;
+  root.updateMatrixWorld(true);
+  // pick the model's objects (skip plain wrapper nodes like "Scene")
+  const picked = [];
+  (function collect(o, depth) {
+    for (const c of o.children) {
+      const hasMesh = c.isMesh || c.getObjectByProperty('isMesh', true);
+      if (!hasMesh) continue;
+      if (!c.isMesh && depth < 3 && c.children.length && /^(scene|root|rootnode|collection|model)/i.test(c.name || '')) { collect(c, depth + 1); continue; }
+      picked.push(c);
+    }
+  })(root, 0);
+  const objects = new Map(), used = new Set();
+  for (const o of picked) {
+    let base = o.name || 'Object', n = base, i = 2;
+    while (used.has(n)) n = base + '_' + i++;
+    used.add(n); o.name = n; objects.set(n, o);
+    o.userData.homeParent = o.parent;
+    o.userData.home = { p: o.position.clone(), q: o.quaternion.clone(), s: o.scale.clone() };
+    o.userData.baseScale = o.getWorldScale(new THREE.Vector3());
+  }
+  const assign = {}, taken = new Set();
+  for (const n of objects.keys()) {
+    let p = saved?.assign?.[n] ?? guessPart(n);
+    if (p && taken.has(p)) p = '';
+    if (p) taken.add(p);
+    assign[n] = p;
+  }
+  model = { name, buffer, root, objects, assign, offsets: saved?.offsets || {}, scale: saved?.scale || 1 };
+  rigRoot.add(root);
+  applyAssignments();
+  bodyYaw = null;
+  renderModelUI(); renderTakes();
+  if (!saved) saveModel();
+}
+
+function removeModel(alsoForget = true) {
+  if (model) { rigRoot.clear(); model = null; }
+  if (alsoForget) { DB.delModel(); }
+  renderModelUI(); renderTakes();
+}
+
+let saveTimer = 0;
+function saveModel() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    if (!model) return;
+    DB.putModel({ id: 'model', name: model.name, buffer: model.buffer, assign: model.assign, offsets: model.offsets, scale: model.scale });
+  }, 300);
+}
+
+function renderModelUI() {
+  const has = !!model;
+  document.getElementById('modelControls').style.display = has ? '' : 'none';
+  document.getElementById('removeModelBtn').style.display = has ? '' : 'none';
+  document.getElementById('modelInfo').textContent = has ? `${model.name} · ${model.objects.size} objects` : 'Use your own model instead of the markers.';
+  if (!has) return;
+  document.getElementById('modelScale').value = model.scale;
+  const list = document.getElementById('partList'); list.innerHTML = '';
+  for (const n of model.objects.keys()) {
+    const row = document.createElement('div'); row.className = 'part';
+    const sel = document.createElement('select');
+    for (const [v, l] of PART_OPTS) { const o = document.createElement('option'); o.value = v; o.textContent = l; sel.appendChild(o); }
+    sel.value = model.assign[n] || '';
+    sel.onchange = () => {
+      const v = sel.value;
+      if (v) for (const k in model.assign) if (k !== n && model.assign[k] === v) model.assign[k] = ''; // one object per part
+      model.assign[n] = v; applyAssignments(); renderModelUI(); saveModel();
+    };
+    const label = document.createElement('span'); label.className = 'pn'; label.textContent = n; label.title = n;
+    row.append(label, sel); list.appendChild(row);
+  }
+  const offs = document.getElementById('offsetList'); offs.innerHTML = '';
+  const active = Object.values(model.assign).filter(Boolean);
+  if (active.length) {
+    const h = document.createElement('div'); h.className = 'sub'; h.style.margin = '8px 0 2px';
+    h.textContent = 'Fine-tune (move in cm, turn in degrees):'; offs.appendChild(h);
+  }
+  for (const part of ['Head', 'Hand_L', 'Hand_R', 'Body']) {
+    if (!active.includes(part)) continue;
+    const off = model.offsets[part];
+    const box = document.createElement('div'); box.className = 'off';
+    box.innerHTML = `<b>${PART_LABEL[part]}</b><div class="grid"><span></span><span>X</span><span>Y</span><span>Z</span></div>`;
+    const grid = box.querySelector('.grid');
+    for (const [key, lab, step] of [['p', 'move', 1], ['r', 'turn', 5]]) {
+      const l = document.createElement('span'); l.textContent = lab === 'move' ? '↔' : '⟳'; l.title = lab; grid.appendChild(l);
+      for (let i = 0; i < 3; i++) {
+        const inp = document.createElement('input'); inp.type = 'number'; inp.step = step; inp.value = off[key][i];
+        inp.oninput = () => { off[key][i] = parseFloat(inp.value) || 0; saveModel(); };
+        grid.appendChild(inp);
+      }
+    }
+    offs.appendChild(box);
+  }
+}
+
+document.getElementById('loadModelBtn').onclick = () => document.getElementById('modelFile').click();
+document.getElementById('modelFile').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  await loadModel(await f.arrayBuffer(), f.name.replace(/\.(glb|gltf)$/i, ''), null);
+  e.target.value = '';
+};
+document.getElementById('removeModelBtn').onclick = () => { if (confirm('Remove the custom model?')) removeModel(true); };
+document.getElementById('modelScale').oninput = e => { if (model) { model.scale = Math.max(0.01, parseFloat(e.target.value) || 1); saveModel(); } };
+document.getElementById('showMarkers').onchange = () => {};
 
 // ---------- in-VR HUD (head-locked) ----------
 const hudCanvas = document.createElement('canvas'); hudCanvas.width = 1024; hudCanvas.height = 256;
@@ -200,6 +439,7 @@ let state = 'idle';          // idle | countdown | rec | play
 let countdownEnd = 0, recStart = 0, recFrames = [];
 let playing = null;          // { take, start, cycle }
 let playAudio = null;
+let recordingVideo = false;
 let takes = [];
 let takeCounter = 1;
 const prevButtons = new WeakMap();
@@ -317,10 +557,10 @@ function addTake(frames, label, audio = null) {
   return take;
 }
 
-function startPlay(take) {
+function startPlay(take, silent = false) {
   stopAudio();
   playing = { take, start: performance.now(), cycle: 0 };
-  if (take.audio) {
+  if (take.audio && !silent) {
     playAudio = new Audio(URL.createObjectURL(take.audio));
     playAudio.play().catch(() => {});
   }
@@ -424,6 +664,130 @@ async function exportMP3(take) {
   }
 }
 
+function exportModelGLB(take) {
+  if (!model) return;
+  const fps = +document.getElementById('fps').value;
+  const { times, parts } = resample(take, fps);
+  const n = times.length;
+  // body track: yaw-only head, smoothed over time
+  let body = null;
+  if (parts.Head) {
+    const pos = parts.Head.pos, rot = new Float32Array(n * 4); let yaw = null;
+    const k = 1 - Math.exp(-5 / fps), q = new THREE.Quaternion();
+    for (let i = 0; i < n; i++) {
+      q.fromArray(parts.Head.rot, i * 4);
+      const tgt = yawOnly(q); yaw = yaw === null ? tgt : lerpAngle(yaw, tgt, k);
+      q.setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw); q.toArray(rot, i * 4);
+    }
+    body = { pos, rot };
+  }
+  const exportScene = new THREE.Scene();
+  exportScene.add(model.root.clone(true));                 // objects you didn't assign stay as they are
+  const tracks = [], m = new THREE.Matrix4(), P = new THREE.Vector3(), Q = new THREE.Quaternion(), S = new THREE.Vector3();
+  for (const [name, part] of Object.entries(model.assign)) {
+    if (!part) continue;
+    const src = model.objects.get(name);
+    const trk = part === 'Body' ? body : parts[part];
+    if (!src || !trk) continue;
+    const obj = src.clone(true); obj.visible = true; exportScene.add(obj);
+    const pos = new Float32Array(n * 3), rot = new Float32Array(n * 4); let pq = null;
+    for (let i = 0; i < n; i++) {
+      const arr = [trk.pos[i * 3], trk.pos[i * 3 + 1], trk.pos[i * 3 + 2], trk.rot[i * 4], trk.rot[i * 4 + 1], trk.rot[i * 4 + 2], trk.rot[i * 4 + 3]];
+      partMatrix(arr, part, src, m).decompose(P, Q, S);
+      if (pq && pq.dot(Q) < 0) Q.set(-Q.x, -Q.y, -Q.z, -Q.w);
+      pq = Q.clone();
+      P.toArray(pos, i * 3); Q.toArray(rot, i * 4);
+      if (i === 0) { obj.position.copy(P); obj.quaternion.copy(Q); obj.scale.copy(S); }
+    }
+    tracks.push(new THREE.VectorKeyframeTrack(obj.name + '.position', times, pos));
+    tracks.push(new THREE.QuaternionKeyframeTrack(obj.name + '.quaternion', times, rot));
+  }
+  if (!tracks.length) { alert('Assign at least one object to a body part first.'); return; }
+  new GLTFExporter().parse(
+    exportScene,
+    result => download(new Blob([result], { type: 'model/gltf-binary' }), `${model.name}_${take.name}_${fps}fps.glb`),
+    err => alert('Export failed: ' + err),
+    { binary: true, animations: [new THREE.AnimationClip(take.name, -1, tracks)] }
+  );
+}
+
+async function exportVideo(take, btn) {
+  if (renderer.xr.isPresenting || recordingVideo) return;
+  const fmt = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm']
+    .find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t));
+  if (!fmt) { alert("This browser can't record video. Try Chrome or Edge on your PC."); return; }
+  // frame the shot: in front of you, looking back at you, based on where your head was during the take
+  let hx = 0, hy = 0, hz = 0, fx = 0, fz = 0, n = 0;
+  const q = new THREE.Quaternion(), f = new THREE.Vector3();
+  for (const fr of take.frames) {
+    const h = fr.p.Head; if (!h) continue;
+    hx += h[0]; hy += h[1]; hz += h[2];
+    q.set(h[3], h[4], h[5], h[6]); f.set(0, 0, -1).applyQuaternion(q); fx += f.x; fz += f.z; n++;
+  }
+  if (!n) { hy = 1.5; fz = -1; n = 1; }
+  hx /= n; hy /= n; hz /= n;
+  const fl = Math.hypot(fx, fz) || 1; fx /= fl; fz /= fl;
+  const dist = +document.getElementById('vidDist').value || 1.3;
+  const saved = { pos: camera.position.clone(), tgt: controls.target.clone(), grid: grid.visible, bg: scene.background };
+  renderer.setPixelRatio(1); renderer.setSize(1920, 1080, false);
+  camera.aspect = 16 / 9; camera.updateProjectionMatrix();
+  controls.target.set(hx, hy - 0.3, hz);
+  camera.position.set(hx + fx * dist, hy - 0.15, hz + fz * dist); controls.update();
+  grid.visible = document.getElementById('vidGrid').checked;
+  if (document.getElementById('vidStars').checked) scene.background = starBackground();
+
+  const stream = renderer.domElement.captureStream(30);
+  let actx = null, src = null;
+  if (take.audio) {
+    try {
+      actx = new AudioContext();
+      const buf = await actx.decodeAudioData(await take.audio.arrayBuffer());
+      src = actx.createBufferSource(); src.buffer = buf;
+      const dest = actx.createMediaStreamDestination(); src.connect(dest);
+      dest.stream.getAudioTracks().forEach(t => stream.addTrack(t));
+    } catch (e) { console.warn('video audio', e); }
+  }
+  const chunks = [];
+  const rec = new MediaRecorder(stream, { mimeType: fmt, videoBitsPerSecond: 12e6 });
+  rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  const stopped = new Promise(r => rec.onstop = r);
+  const label = btn.textContent; btn.disabled = true;
+  stopPlay(); recordingVideo = true; state = 'play';
+  rec.start(250); startPlay(take, true); src?.start();
+  const endAt = performance.now() + take.duration * 1000 + 200;
+  while (performance.now() < endAt) {
+    btn.textContent = 'Recording ' + Math.ceil((endAt - performance.now()) / 1000) + 's';
+    await new Promise(r => setTimeout(r, 200));
+  }
+  rec.stop(); await stopped;
+  try { src?.stop(); actx?.close(); } catch (e) {}
+  recordingVideo = false; stopPlay(); setMarkers(null);
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2)); renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  grid.visible = saved.grid; scene.background = saved.bg;
+  btn.textContent = label; btn.disabled = false;
+  const ext = fmt.includes('mp4') ? 'mp4' : 'webm';
+  download(new Blob(chunks, { type: fmt.split(';')[0] }), `${model ? model.name + '_' : ''}${take.name}.${ext}`);
+}
+
+let starBg = null;
+function starBackground() {     // simple star field behind the character for videos
+  if (starBg) return starBg;
+  const c = document.createElement('canvas'); c.width = 4096; c.height = 2048;
+  const g = c.getContext('2d');
+  const grad = g.createRadialGradient(2048, 1024, 100, 2048, 1024, 2200);
+  grad.addColorStop(0, '#141436'); grad.addColorStop(1, '#03030a');
+  g.fillStyle = grad; g.fillRect(0, 0, 4096, 2048);
+  for (let i = 0; i < 6000; i++) {
+    const r = Math.random() ** 4 * 1.6 + 0.35, a = Math.random() ** 2;
+    g.fillStyle = `rgba(${200 + Math.random() * 55 | 0},${210 + Math.random() * 45 | 0},255,${0.3 + a * 0.7})`;
+    g.beginPath(); g.arc(Math.random() * 4096, Math.random() * 2048, r, 0, 7); g.fill();
+  }
+  starBg = new THREE.CanvasTexture(c); starBg.colorSpace = THREE.SRGBColorSpace;
+  starBg.mapping = THREE.EquirectangularReflectionMapping;
+  return starBg;
+}
+
 function exportJSON(take) {
   const data = { name: take.name, created: take.created, units: 'meters', upAxis: 'Y (WebXR, -Z forward)',
                  format: 'p[name] = [px,py,pz,qx,qy,qz,qw]', frames: take.frames };
@@ -455,10 +819,12 @@ function renderTakes() {
     const div = document.createElement('div'); div.className = 'take';
     div.innerHTML = `<div class="name">${take.name}</div>
       <div class="meta">${take.duration.toFixed(1)} s · ${take.frames.length} frames · ${take.hasHands ? 'hand tracking' : 'controllers'} · ${take.partNames.length} tracks${take.audio ? ' · 🎤 voice' : ''}</div>
-      <div class="row"><button class="primary" data-a="glb">.glb</button><button data-a="json">.json</button>${take.audio ? '<button data-a="mp3">.mp3</button>' : ''}
+      <div class="row"><button class="primary" data-a="glb">.glb</button>${model ? '<button class="primary" data-a="model">Model .glb</button>' : ''}<button data-a="video">Video</button><button data-a="json">.json</button>${take.audio ? '<button data-a="mp3">.mp3</button>' : ''}
       <button data-a="play">Preview</button><button data-a="del">Delete</button></div>`;
     div.querySelector('[data-a=glb]').onclick = () => exportGLB(take);
     div.querySelector('[data-a=json]').onclick = () => exportJSON(take);
+    div.querySelector('[data-a=video]').onclick = e => exportVideo(take, e.currentTarget);
+    if (model) div.querySelector('[data-a=model]').onclick = () => exportModelGLB(take);
     if (take.audio) div.querySelector('[data-a=mp3]').onclick = () => exportMP3(take);
     div.querySelector('[data-a=play]').onclick = () => { state = 'play'; startPlay(take); };
     div.querySelector('[data-a=del]').onclick = () => {
@@ -478,21 +844,28 @@ const DB = {
   db: null,
   async open() {
     this.db = await new Promise((res, rej) => {
-      const r = indexedDB.open('vr-mocap', 1);
-      r.onupgradeneeded = () => r.result.createObjectStore('takes', { keyPath: 'id' });
+      const r = indexedDB.open('vr-mocap', 2);
+      r.onupgradeneeded = () => {
+        const db = r.result;
+        if (!db.objectStoreNames.contains('takes')) db.createObjectStore('takes', { keyPath: 'id' });
+        if (!db.objectStoreNames.contains('model')) db.createObjectStore('model', { keyPath: 'id' });
+      };
       r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
     });
   },
-  req(mode, fn) {
+  req(mode, fn, store = 'takes') {
     if (!this.db) return Promise.resolve(null);
     return new Promise((res, rej) => {
-      const r = fn(this.db.transaction('takes', mode).objectStore('takes'));
+      const r = fn(this.db.transaction(store, mode).objectStore(store));
       r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
     }).catch(e => console.warn('storage', e));
   },
   all() { return this.req('readonly', s => s.getAll()); },
   put(t) { return this.req('readwrite', s => s.put(t)); },
-  del(id) { return this.req('readwrite', s => s.delete(id)); }
+  del(id) { return this.req('readwrite', s => s.delete(id)); },
+  getModel() { return this.req('readonly', s => s.get('model'), 'model'); },
+  putModel(m) { return this.req('readwrite', s => s.put(m), 'model'); },
+  delModel() { return this.req('readwrite', s => s.delete('model'), 'model'); }
 };
 try {
   await DB.open();
@@ -500,6 +873,11 @@ try {
   takeCounter = takes.length + 1;
 } catch (e) { console.warn('IndexedDB unavailable', e); }
 renderTakes();
+try {
+  const savedModel = await DB.getModel();
+  if (savedModel?.buffer) await loadModel(savedModel.buffer, savedModel.name, savedModel);
+} catch (e) { console.warn('model restore failed', e); }
+renderModelUI();
 
 // ---------- loop ----------
 const fmt = s => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
@@ -518,15 +896,19 @@ renderer.setAnimationLoop((time, frame) => {
   if (state === 'play' && playing) {
     const tk = playing.take;
     const el = (now - playing.start) / 1000, dur = Math.max(tk.duration, 0.001);
-    const cycle = Math.floor(el / dur), t = el % dur;
+    const cycle = recordingVideo ? 0 : Math.floor(el / dur), t = recordingVideo ? Math.min(el, dur) : el % dur;
     if (cycle !== playing.cycle) {          // looped: restart voice so it stays in sync
       playing.cycle = cycle;
       if (playAudio) { playAudio.currentTime = 0; playAudio.play().catch(() => {}); }
     }
-    setMarkers(frameAt(tk, t).p, true);
+    const fp = frameAt(tk, t).p;
+    setMarkers(fp, true); updateModel(fp, true, false);
   } else if (live) {
     markerRoot.position.set(0, 0, 0); markerRoot.rotation.set(0, 0, 0);
-    setMarkers(live, false);
+    setMarkers(live, false); updateModel(live, false, true);
+  } else if (!renderer.xr.isPresenting && model) {
+    markerRoot.position.set(0, 0, 0); markerRoot.rotation.set(0, 0, 0);
+    updateModel(REST_PARTS, true, false);       // show the model standing still so you can check it
   }
 
   if (renderer.xr.isPresenting) {
